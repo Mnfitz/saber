@@ -750,15 +750,23 @@ namespace saber::raii {
 
 inline void ResourceDeleter<events::EventToken>::operator()(events::EventToken& inEventToken) const noexcept
 {
-	// Check whether the token and Event Manager exists
-	if (inEventToken)
+	do
 	{
-		auto eventManager = mWeakManager.lock();
-		if (eventManager)
+		// Check whether the token and Event Manager exists
+		if (!inEventToken)
 		{
-			eventManager->Unregister(inEventToken); // OK now — EventManager is complete
+			break;
 		}
-	}
+
+		auto eventManager = mWeakManager.lock();
+		if (!eventManager)
+		{
+			break;
+		}
+
+		eventManager->Unregister(inEventToken); // OK now — EventManager is complete
+
+	} while (false);
 }
 
 } // namespace saber::raii
