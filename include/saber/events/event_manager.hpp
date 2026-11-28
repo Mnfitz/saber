@@ -432,16 +432,20 @@ namespace detail {
 #endif
 
 class EventManagerImpl final :
-	public EventManager // EventManagerImpl is-a EventManager
+	public EventManager // is-a: EventManager
 {
 public:
 	~EventManagerImpl() override = default;
 
 private:
-	friend class EventManager; // allow Make() to construct it
-    EventManagerImpl() = default;
+	friend class EventManager; // allow EventManager::Make() to construct EventManagerImpl{}
+	EventManagerImpl() = default;
+	// Writers call this before changing registrations. A notification snapshot shares the current vector;
+	// when that happens, detach the writer onto a copy so the active iteration remains unchanged.
+	auto& GetCallbackListOrCopy();
 
 private:
+	// --- EventManager(NVI)---
 	Token OnRegister(std::type_index inEventKind, EventCallback&& ioCallback) override;
 	void OnUnregister(Token inToken) override;
 	void OnNotify(std::type_index inEventKind, std::any&& inAnyArgs) override;
@@ -449,26 +453,24 @@ private:
 private:
 	using CallbackList = std::vector<std::tuple<Token, std::type_index, EventCallback>>;
 	using CallbackElement = CallbackList::value_type;
-	std::shared_ptr<CallbackList> mCallbackList{ std::make_shared<CallbackList>() };
-
-	// Writers call this before changing registrations. A notification snapshot shares the current vector;
-	// when that happens, detach the writer onto a copy so the active iteration remains unchanged.
-	CallbackList& GetCallbackListOrCopy()
-	{
-		// This implementation is single-threaded; use_count() is not a synchronization primitive.
-		{
-			const bool hasActiveSnapshot = (mCallbackList.use_count() > 1);
-			if (hasActiveSnapshot)
-			{
-				mCallbackList = std::make_shared<CallbackList>(*mCallbackList);
-			}
-		}
-		return *mCallbackList;
-	}
-
+	std::shared_ptr<CallbackList> mCallbackList{std::make_shared<CallbackList>()};
 }; // class EventManagerImpl
 
 // --- inlines ---
+
+inline auto& EventManagerImpl::GetCallbackListOrCopy()
+{
+	// This implementation is single-threaded; use_count() is not a synchronization primitive.
+	{
+		const bool hasActiveSnapshot = (mCallbackList.use_count() > 1);
+		if (hasActiveSnapshot)
+		{
+			// Detach to a copy so the active snapshot remains unchanged
+			mCallbackList = std::make_shared<CallbackList>(*mCallbackList);
+		}
+	}
+	return *mCallbackList;
+}
 
 inline EventManager::Token
 	EventManagerImpl::OnRegister(std::type_index inEventKind, EventCallback&& ioCallback)
@@ -486,7 +488,7 @@ inline void EventManagerImpl::OnUnregister(Token inToken)
 	auto& callbackList = GetCallbackListOrCopy();
 	auto findToken = [inToken](const CallbackElement& inElement)
 	{
-		const auto& token = std::get<0>(inElement); // <0> is `Token` in the tuple
+		const auto& token = std::get<0>(inElement); // <0> is `Token` from the tuple
 		const bool wasFound = (token == inToken);
 		return wasFound;
 	};
@@ -512,10 +514,11 @@ inline void EventManagerImpl::OnNotify(std::type_index inEventKind, std::any&& i
 	// Keep the current vector alive for this dispatch. Reentrant mutations will detach to a copy, so this
 	// notification sees a fixed registration set even if a callback registers or unregisters callbacks.
 	auto snapshot = mCallbackList;
-	auto findAllCallbacks = [&inAnyArgs, &inEventKind](const auto& inElement) -> void
+	auto invokeMatchingCallbacks = [&inAnyArgs, &inEventKind](const auto& inElement) -> void
 	{
 		const auto& [token, kind, callback] = inElement;
-		if (inEventKind == kind)
+		const bool isMatching = (inEventKind == kind);
+		if (isMatching)
 		{
 			// Stop exceptions from propogating to top level with try/catch
 			try
@@ -533,7 +536,7 @@ inline void EventManagerImpl::OnNotify(std::type_index inEventKind, std::any&& i
 
 	// Visit the stable snapshot. Only matching event kinds are invoked; its shared ownership is released
 	// automatically on return, allowing an obsolete pre-mutation vector to be reclaimed.
-	std::for_each(snapshot->begin(), snapshot->end(), findAllCallbacks);
+	std::for_each(snapshot->begin(), snapshot->end(), invokeMatchingCallbacks);
 }
 
 #if SABER_PRAGMA(REGION)
@@ -555,11 +558,12 @@ public:
 	~EventManagerParallelImpl() override = default;
 
 private:
-	friend class EventManager; // allow Make() to construct it
-    EventManagerParallelImpl() = default;
+	friend class EventManager; // allow EventManager::Make() to construct EventManagerParallelImpl
+	EventManagerParallelImpl() = default;
 	auto& GetCallbackListOrCopy();
 
 private:
+	// --- EventManager(NVI)---
 	Token OnRegister(std::type_index inEventKind, EventCallback&& ioCallback) override;
 	void OnUnregister(Token inToken) override;
 	void OnNotify(std::type_index inEventKind, std::any&& inAnyArgs) override;
@@ -567,7 +571,7 @@ private:
 private:
 	using CallbackList = std::vector<std::tuple<Token, std::type_index, EventCallback>>;
 	using CallbackElement = CallbackList::value_type;
-	std::shared_ptr<CallbackList> mCallbackList{ std::make_shared<CallbackList>() };
+	std::shared_ptr<CallbackList> mCallbackList{std::make_shared<CallbackList>()};
 	std::mutex mMutex;
 }; // class EventManagerParallelImpl
 
@@ -638,7 +642,8 @@ inline void EventManagerParallelImpl::OnNotify(std::type_index inEventKind, std:
 	auto invokeMatchingCallbacks = [inEventKind, &inAnyArgs](const auto& inElement)
 	{
 		const auto& [token, kind, callback] = inElement;
-		if (inEventKind == kind)
+		const bool isMatching = (inEventKind == kind);
+		if (isMatching)
 		{
 			try {
 				EventManager::Invoke(callback, inAnyArgs);
