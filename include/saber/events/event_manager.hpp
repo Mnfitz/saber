@@ -57,21 +57,21 @@ template<>
 struct ResourceDeleter<events::EventToken>
 {
 public:
-    // A default constructed Deleter has no EventManager, and so does nothing.
-    // This is what makes a default constructed (empty) TokenHandler possible.
-    constexpr ResourceDeleter() noexcept = default;
+	// A default constructed Deleter has no EventManager, and so does nothing.
+	// This is what makes a default constructed (empty) TokenHandler possible.
+	constexpr ResourceDeleter() noexcept = default;
 
-    explicit ResourceDeleter(std::weak_ptr<events::EventManager>&& inEventManager) noexcept :
-        mWeakManager{std::move(inEventManager)}
-    {
-    }
+	explicit ResourceDeleter(std::weak_ptr<events::EventManager>&& inEventManager) noexcept :
+		mWeakManager{std::move(inEventManager)}
+	{
+	}
 
-    // Declaration only — EventManager is still incomplete here, which is fine
-    // because we aren't calling any of its members yet.
-    void operator()(events::EventToken& inEventToken) const noexcept;
+	// Declaration only — EventManager is still incomplete here, which is fine
+	// because we aren't calling any of its members yet.
+	void operator()(events::EventToken& inEventToken) const noexcept;
 
 private:
-    std::weak_ptr<events::EventManager> mWeakManager{};
+	std::weak_ptr<events::EventManager> mWeakManager{};
 }; // struct ResourceDeleter
 
 } // namespace saber::raii
@@ -95,16 +95,18 @@ struct LambdaTraits : public LambdaTraits<decltype(&T::operator())>
 	// its operator().
 }; // struct LambdaTraits<>
 
+ // Specialization for most lambdas (the default) "const capture": `auto l = [/*const*/]() {};`
 template<typename C, typename R, typename A1, typename A2>
-struct LambdaTraits<R(C::*)(A1, A2) const> // For most (const) lambdas: `auto l = [/*const*/]() {};` by default "const capture"
+struct LambdaTraits<R(C::*)(A1, A2) const>
 {
 	using Arg1Type = std::decay_t<A1>;
 	using Arg2Type = std::decay_t<A2>;
 	using ResultType = std::decay_t<R>;
 }; // struct LambdaTraits<const>
 
+ // Specialization for mutable lambdas, with "mutable capture": `auto l = [/*mutable*/]() mutable {};`
 template<typename C, typename R, typename A1, typename A2>
-struct LambdaTraits<R(C::*)(A1, A2)> // For mutable lambdas: `auto l = [/*mutable*/]() mutable {};`
+struct LambdaTraits<R(C::*)(A1, A2)>
 {
 	using Arg1Type = std::decay_t<A1>;
 	using Arg2Type = std::decay_t<A2>;
