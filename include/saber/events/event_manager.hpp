@@ -25,6 +25,10 @@
 
 namespace saber {
 
+// REVISIT j3fitz 29nov2026: Consider moving `UsingRAII` and `ThreadingPolicy`
+// to another header, since they are not specific to EventManager.
+// Either "saber/utility.hpp" or a new, more general, header file.
+
 /// @brief Tag selecting the RAII-returning EventManager::Register overload.
 struct UsingRAII {};
 
@@ -64,6 +68,7 @@ public:
 	explicit ResourceDeleter(std::weak_ptr<events::EventManager>&& inEventManager) noexcept :
 		mWeakManager{std::move(inEventManager)}
 	{
+		// This space intentionally blank
 	}
 
 	// Declaration only — EventManager is still incomplete here, which is fine
