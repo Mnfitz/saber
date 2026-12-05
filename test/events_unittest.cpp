@@ -89,7 +89,7 @@ TEST_CASE("EventCallback wraps callbacks for EventManager dispatch", "[EventCall
     {
         const auto callback = EventCallback([](const TestSender&, const DamageEvent&) {});
 
-        REQUIRE((callback.GetEventKind() == std::type_index{typeid(std::tuple<TestSender, DamageEvent>)}));
+        REQUIRE((callback.GetEventKind() == std::type_index{typeid(std::tuple<TestSender&, const DamageEvent&>)}));
     }
 
     SECTION("Const EventCallback can be registered and dispatched")

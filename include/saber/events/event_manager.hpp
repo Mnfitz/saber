@@ -21,6 +21,7 @@
 #include <tuple>
 #include <typeindex>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace saber {
@@ -91,37 +92,51 @@ struct EventArgsTraits
 	inline static const std::type_index kTypeIndex = typeid(ValueType);
 }; // struct EventArgsTraits<>
 
+// Extracts the (sender, event) parameter types from anything that can describe an event signature:
+// free-function pointers, member-function pointers, and class types with a single non-template operator().
+template<typename A1, typename A2>
+struct CallableArgs
+{
+	using Arg1Type = std::decay_t<A1>;
+	using Arg2Type = std::decay_t<A2>;
+}; // struct CallableArgs<>
+
+// Primary template: class types (lambdas, functors) forward to the specialization for their operator().
 template<typename T>
-struct LambdaTraits : public LambdaTraits<decltype(&T::operator())>
+struct CallableTraits : public CallableTraits<decltype(&T::operator())>
 {
-	// This primary template is never instantiated;
-	// Only used to deduce the argument types of a
-	// lambda by forwarding to the specialization for
-	// its operator().
-}; // struct LambdaTraits<>
+	// This space intentionally blank
+}; // struct CallableTraits<>
 
- // Specialization for most lambdas (the default) "const capture": `auto l = [/*const*/]() {};`
-template<typename C, typename R, typename A1, typename A2>
-struct LambdaTraits<R(C::*)(A1, A2) const>
-{
-	using Arg1Type = std::decay_t<A1>;
-	using Arg2Type = std::decay_t<A2>;
-	using ResultType = std::decay_t<R>;
-}; // struct LambdaTraits<const>
+// Free functions. Since C++17 `noexcept` is part of the function type, so it needs its own specialization.
+template<typename R, typename A1, typename A2>
+struct CallableTraits<R(*)(A1, A2)> : public CallableArgs<A1, A2> {};
 
- // Specialization for mutable lambdas, with "mutable capture": `auto l = [/*mutable*/]() mutable {};`
+template<typename R, typename A1, typename A2>
+struct CallableTraits<R(*)(A1, A2) noexcept> : public CallableArgs<A1, A2> {};
+
+// Member functions. This also covers a lambda's operator(): const for the default lambda,
+// non-const for a `mutable` lambda.
 template<typename C, typename R, typename A1, typename A2>
-struct LambdaTraits<R(C::*)(A1, A2)>
-{
-	using Arg1Type = std::decay_t<A1>;
-	using Arg2Type = std::decay_t<A2>;
-	using ResultType = std::decay_t<R>;
-}; // struct LambdaTraits<mutable>
+struct CallableTraits<R(C::*)(A1, A2)> : public CallableArgs<A1, A2> {};
+
+template<typename C, typename R, typename A1, typename A2>
+struct CallableTraits<R(C::*)(A1, A2) const> : public CallableArgs<A1, A2> {};
+
+template<typename C, typename R, typename A1, typename A2>
+struct CallableTraits<R(C::*)(A1, A2) noexcept> : public CallableArgs<A1, A2> {};
+
+template<typename C, typename R, typename A1, typename A2>
+struct CallableTraits<R(C::*)(A1, A2) const noexcept> : public CallableArgs<A1, A2> {};
 
 inline EventToken GenerateToken()
 {
-	static std::atomic<std::uint64_t> sCounter{0};
-	return EventToken{sCounter.fetch_add(1, std::memory_order_relaxed)};
+	// Note: Token 0 is a sentinel value for a null token, so the counter starts at 1.
+	// Check the value fetch_add returned (not a separate load) so the overflow check is race-free.
+	static std::atomic<std::uint64_t> sCounter{1};
+	const auto value = sCounter.fetch_add(1, std::memory_order_relaxed);
+	SABER_ASSERT(value != 0); // 0 only after wraparound
+	return EventToken{value};
 }
 
 } // namespace detail
@@ -151,9 +166,11 @@ public:
 	/// @tparam Function Function type pointed to by `inFunction`.
 	/// @param inFunction Function to invoke for each matching notification; it must accept the inferred sender and event arguments.
 	/// @details The pointer is copied into the wrapper; the function is not owned. Its return value, if any, is ignored.
-	template<typename Function>
+	template<typename Function,
+		typename = std::enable_if_t<std::is_function_v<Function>>>
 	EventCallback(Function* inFunction) :
-		EventCallback{[=](auto&&... inArgs) { inFunction(inArgs...); }}
+		EventCallback{SignatureTag<detail::CallableTraits<Function*>>{},
+			[inFunction](auto& inSender, const auto& inEvent) { inFunction(inSender, inEvent); }}
 	{
 		// This space intentionally blank
 	}
@@ -165,24 +182,32 @@ public:
 	/// @param inMethod Member function to invoke for each matching notification.
 	/// @details The object and method pointers are copied; the object is not owned. The member function must accept
 	///          the inferred sender and event arguments. Its return value, if any, is ignored.
-	template<typename Object, typename Method>
+	template<typename Object, typename Method,
+		typename = std::enable_if_t<std::is_member_function_pointer_v<Method>>>
 	EventCallback(Object* inObject, Method inMethod) :
-		EventCallback{[=](auto&&... inArgs) { (inObject->*inMethod)(inArgs...); }}
+		EventCallback{SignatureTag<detail::CallableTraits<Method>>{},
+			[inObject, inMethod](auto& inSender, const auto& inEvent) { (inObject->*inMethod)(inSender, inEvent); }}
 	{
 		// This space intentionally blank
 	}
 
-	/// @brief Wraps a member function bound to a shared object and takes ownership of the supplied shared pointer.
+	/// @brief Wraps a member function bound to a shared object; the callback shares ownership of the object.
 	/// @tparam Object Type of the object receiving the member-function call.
 	/// @tparam Method Member-function pointer type.
-	/// @param ioObject Rvalue shared pointer whose ownership is moved into the callback.
+	/// @param inObject Shared pointer to the object. An rvalue is moved into the callback; an lvalue is copied.
+	///        It is taken by value so that an lvalue does not silently select the weak_ptr overload instead.
 	/// @param inMethod Member function to invoke for each matching notification.
 	/// @details The callback keeps the object alive as long as this wrapper or a copy retaining the captured shared
 	///          pointer exists. The member function must accept the inferred sender and event arguments; its return
 	///          value, if any, is ignored.
-	template<typename Object, typename Method>
-	EventCallback(std::shared_ptr<Object>&& ioObject, Method inMethod) :
-		EventCallback{[object = std::move(ioObject), inMethod](auto&&... inArgs) { (object->*inMethod)(inArgs...); }}
+	template<typename Object, typename Method,
+		typename = std::enable_if_t<std::is_member_function_pointer_v<Method>>>
+	EventCallback(std::shared_ptr<Object> inObject, Method inMethod) :
+		EventCallback{SignatureTag<detail::CallableTraits<Method>>{},
+			[object = std::move(inObject), inMethod](auto& inSender, const auto& inEvent)
+			{
+				((*object).*inMethod)(inSender, inEvent); // std::shared_ptr has no operator->*
+			}}
 	{
 		// This space intentionally blank
 	}
@@ -198,23 +223,26 @@ public:
 	///          return value is ignored. This wrapper does not keep the object alive between notifications.
 	template<typename Object, typename MethodOrLambda>
 	EventCallback(std::weak_ptr<Object>&& ioObject, MethodOrLambda&& ioMethodOrLambda) :
-		EventCallback{[weakObject = std::move(ioObject), methodOrLambda = std::forward<MethodOrLambda>(ioMethodOrLambda)](auto&&... inArgs)
-		{
-			if (auto object = weakObject.lock())
+		EventCallback{SignatureTag<detail::CallableTraits<std::decay_t<MethodOrLambda>>>{},
+			[weakObject = std::move(ioObject), methodOrLambda = std::forward<MethodOrLambda>(ioMethodOrLambda)]
+			(auto& inSender, const auto& inEvent) mutable // mutable: allows a mutable user lambda
 			{
-				constexpr bool isMethod = std::is_member_function_pointer_v<MethodOrLambda>;
-				if constexpr (isMethod)
+				if (auto object = weakObject.lock())
 				{
-					auto& method = methodOrLambda;
-					(object->*method)(inArgs...);
+					// decay_t: MethodOrLambda is a reference type when the argument is an lvalue
+					constexpr bool isMethod = std::is_member_function_pointer_v<std::decay_t<MethodOrLambda>>;
+					if constexpr (isMethod)
+					{
+						auto& method = methodOrLambda;
+						((*object).*method)(inSender, inEvent); // std::shared_ptr has no operator->*
+					}
+					else // isLambda
+					{
+						auto& lambda = methodOrLambda;
+						lambda(inSender, inEvent);
+					}
 				}
-				else // isLambda
-				{
-					auto& lambda = methodOrLambda;
-					lambda(inArgs...);
-				}
-			}
-		}}
+			}}
 	{
 		// This space intentionally blank
 	}
@@ -225,35 +253,52 @@ public:
 	/// @details The callable must be invocable as `(SenderType&, const EventType&)`. Its argument types are deduced
 	///          and used for event matching. The callable's return value is ignored; `void` is the intended return
 	///          type. Captures follow their normal C++ copy, move, and lifetime semantics.
-	template<typename Lambda>
+	///          The constructor only accepts class types other than EventCallback, so copying an EventCallback
+	///          uses the copy constructor, and plain functions use the function-pointer overload.
+	template<typename Lambda,
+		typename = std::enable_if_t<std::is_class_v<std::decay_t<Lambda>> &&
+		                            !std::is_same_v<std::decay_t<Lambda>, EventCallback>>>
 	EventCallback(Lambda&& ioLambda) :
-		mAnyCallback{std::forward<Lambda>(ioLambda)}
+		EventCallback{SignatureTag<detail::CallableTraits<std::decay_t<Lambda>>>{}, std::forward<Lambda>(ioLambda)}
 	{
-		// Deduce the argument types of the input ioLambda
-		using LambdaType = std::decay_t<Lambda>;
-		using AutoDeduceTraits = detail::LambdaTraits<decltype(&LambdaType::operator())>;
-		using SenderType = typename AutoDeduceTraits::Arg1Type;
-		using EventType = typename AutoDeduceTraits::Arg2Type;
+		// This space intentionally blank
+	}
 
-		using ArgsTraits = detail::EventArgsTraits<SenderType, EventType>;
+private:
+	// Carries the type that describes the callback's (sender, event) signature separately from the
+	// callable that is actually stored. That lets the public constructors store generic adapter
+	// lambdas, whose operator() is a template and cannot be inspected directly.
+	template<typename Traits>
+	struct SignatureTag {};
 
-		// Store static function ptr* to routine taht knows how
-		// to invoke the lambda using the correct argument types
+	// All public constructors delegate here.
+	template<typename Traits, typename Callable>
+	EventCallback(SignatureTag<Traits>, Callable&& ioCallable) :
+		mAnyCallback{std::forward<Callable>(ioCallable)}
+	{
+		using SenderType = typename Traits::Arg1Type;
+		using EventType = typename Traits::Arg2Type;
+		using StoredType = std::decay_t<Callable>;
+		using ArgsTraits = detail::EventArgsTraits<SenderType&, const EventType&>;
+
+		static_assert(std::is_invocable_v<StoredType&, SenderType&, const EventType&>,
+					  "Must be invocable as: callback(SenderType&, const EventType&) -> void");
+
+		// Store static function ptr* to a routine that knows how to invoke
+		// the stored callable using the correct argument types
 		mInvoker = +[](std::any& inCallback, const std::any& inArgs)
 		{
 			using ArgsType = typename ArgsTraits::ValueType;
-			const auto& args = std::any_cast<const ArgsType&>(inArgs);
-			const auto& [sender, event] = args;
+			const auto& [sender, event] = std::any_cast<const ArgsType&>(inArgs);
 
-			auto& callback = std::any_cast<Lambda&>(inCallback);
+			auto& callback = std::any_cast<StoredType&>(inCallback);
 			callback(sender, event);
 		};
 		// Store "id" that describes the sender/event args suitable for this callback
 		mEventKind = ArgsTraits::kTypeIndex;
-
-		static_assert(std::is_invocable_v<Lambda, SenderType&, const EventType&>,
-					  "Must be invocable as: ioLambda(SenderType&, const EventType&) -> void");
 	}
+
+public:
 
 	/// @brief Gets the type key used by EventManager to match notifications to this callback.
 	/// @return The `std::type_index` for the tuple of the deduced sender and event types.
@@ -555,9 +600,15 @@ inline void EventManagerImpl::OnNotify(std::type_index inEventKind, std::any&& i
 #pragma region class EventManagerParallelImpl
 #endif
 
-// Parallel implementation. The mutex protects publication and mutation of the current callback vector, but is
-// deliberately not held while user callbacks run. Notifications retain immutable snapshots; writers use
-// copy-on-write when any notification is still reading the published vector.
+// Parallel implementation, using RCU (read-copy-update). A published callback list is never modified:
+// writers build a replacement list under mMutex and swap it in, while notifiers take a shared snapshot
+// under mMutex and then dispatch without holding the lock. Because nothing ever writes to a list a
+// notifier can see, no use_count() check or memory fence is needed for correctness.
+//
+// List elements hold the callback through shared_ptr<const EventCallback>, so building a replacement
+// list copies reference counts rather than the callbacks themselves (no std::any copies, no allocations
+// per callback). Retired lists, and the callbacks they own, are released after mMutex is unlocked, so a
+// callback's destructor may safely call back into this manager.
 class EventManagerParallelImpl final :
 	public EventManager // is-a: EventManager
 {
@@ -567,7 +618,6 @@ public:
 private:
 	friend class EventManager; // allow EventManager::Make() to construct EventManagerParallelImpl
 	EventManagerParallelImpl() = default;
-	auto& GetCallbackListOrCopy();
 
 private:
 	// --- EventManager(NVI)---
@@ -576,84 +626,86 @@ private:
 	void OnNotify(std::type_index inEventKind, std::any&& inAnyArgs) override;
 
 private:
-	using CallbackList = std::vector<std::tuple<Token, std::type_index, EventCallback>>;
+	using CallbackPtr = std::shared_ptr<const EventCallback>;
+	using CallbackList = std::vector<std::tuple<Token, std::type_index, CallbackPtr>>;
 	using CallbackElement = CallbackList::value_type;
-	std::shared_ptr<CallbackList> mCallbackList{std::make_shared<CallbackList>()};
+	using CallbackListPtr = std::shared_ptr<const CallbackList>;
+
+	// The currently published list. Read and replaced only while holding mMutex; never modified in place.
+	CallbackListPtr mCallbackList{std::make_shared<CallbackList>()};
 	std::mutex mMutex;
 }; // class EventManagerParallelImpl
 
 // --- inlines ---
 
-inline auto& EventManagerParallelImpl::GetCallbackListOrCopy()
-{
-	// The caller holds mMutex. If a notifier retains the current vector, publish a private copy before writing;
-	// readers then continue safely against the unchanged snapshot while this thread updates the new vector.
-	{
-		const bool hasActiveSnapshots = (mCallbackList.use_count() > 1);
-		if (hasActiveSnapshots)
-		{
-			mCallbackList = std::make_shared<CallbackList>(*mCallbackList);
-		}
-	}
-	return *mCallbackList;
-}
-
 inline EventManager::Token
-	EventManagerParallelImpl::OnRegister(std::type_index inArgsType, EventCallback&& ioCallback)
+	EventManagerParallelImpl::OnRegister(std::type_index inEventKind, EventCallback&& ioCallback)
 {
-	Token token;
+	// Token generation is atomic and the callback allocation needs no lock, so do both before locking.
+	const Token token = GenerateToken();
+	CallbackPtr callback = std::make_shared<EventCallback>(std::move(ioCallback));
+
+	CallbackListPtr retired;
 	{
-		// Serialize token creation and publication of the updated registration vector.
 		std::lock_guard<std::mutex> lock(mMutex);
-		
-		token = GenerateToken();
-		auto& callbackList = GetCallbackListOrCopy();
-		callbackList.emplace_back(token, inArgsType, std::move(ioCallback));
-	} 
+
+		// Copy the published list (reference-count bumps only), append, and publish the replacement.
+		auto next = std::make_shared<CallbackList>();
+		next->reserve(mCallbackList->size() + 1);
+		next->insert(next->end(), mCallbackList->begin(), mCallbackList->end());
+		next->emplace_back(token, inEventKind, std::move(callback));
+		retired = std::exchange(mCallbackList, std::move(next));
+	}
+	// `retired` is released here, outside the lock. Notifiers still holding it keep it alive.
 	return token;
 }
 
 inline void EventManagerParallelImpl::OnUnregister(Token inToken)
 {
+	CallbackListPtr retired;
 	{
-		// Serialize lookup and removal; copy-on-write preserves callback lists already captured by notifiers.
 		std::lock_guard<std::mutex> lock(mMutex);
-		
-		auto& callbackList = GetCallbackListOrCopy();
-		auto element = std::find_if(callbackList.begin(), callbackList.end(),
-			[inToken](const CallbackElement& inElement)
-			{ 
-				const auto& [token, typeIndex, callback] = inElement;
-				const bool wasFound = (token == inToken);
-				return wasFound; 
-			});
-		SABER_REQUIRE(element != callbackList.end());
 
-		// Fancy swap delete; overwrite iterator with last element in list then remove last element
-		*element = std::move(callbackList.back());
-		callbackList.pop_back();
+		const CallbackList& current = *mCallbackList;
+		const auto found = std::find_if(current.begin(), current.end(),
+			[inToken](const CallbackElement& inElement)
+			{
+				const auto& token = std::get<0>(inElement); // <0> is `Token` from the tuple
+				const bool wasFound = (token == inToken);
+				return wasFound;
+			});
+		SABER_REQUIRE(found != current.end());
+
+		// Copy everything except the removed registration. This preserves registration order.
+		auto next = std::make_shared<CallbackList>();
+		next->reserve(current.size() - 1);
+		next->insert(next->end(), current.begin(), found);
+		next->insert(next->end(), std::next(found), current.end());
+		retired = std::exchange(mCallbackList, std::move(next));
 	}
+	// The old list is released here, outside the lock. If no notifier still holds a snapshot that contains it,
+	// the removed callback is destroyed now, so its destructor may safely call back into this manager.
 }
 
 inline void EventManagerParallelImpl::OnNotify(std::type_index inEventKind, std::any&& inAnyArgs)
 {
-	std::shared_ptr<CallbackList> snapshot;
+	CallbackListPtr snapshot;
 	{
-		// Capture a consistent list while synchronized, then release the mutex before executing user code.
+		// Capture the published list while synchronized, then release the mutex before executing user code.
 		std::lock_guard<std::mutex> lock(mMutex);
 		snapshot = mCallbackList;
 	}
 
-	// The snapshot is immutable for this dispatch. Different matching callbacks may run concurrently, so callback
-	// captures and externally shared state must be safe for concurrent invocation.
-	auto invokeMatchingCallbacks = [inEventKind, &inAnyArgs](const auto& inElement)
+	// The snapshot is immutable. Different matching callbacks may run concurrently, and the same callback may
+	// run concurrently across overlapping notifications, so callback state must be safe for concurrent invocation.
+	auto invokeMatchingCallbacks = [inEventKind, &inAnyArgs](const CallbackElement& inElement)
 	{
 		const auto& [token, kind, callback] = inElement;
 		const bool isMatching = (inEventKind == kind);
 		if (isMatching)
 		{
 			try {
-				EventManager::Invoke(callback, inAnyArgs);
+				EventManager::Invoke(*callback, inAnyArgs);
 			}
 			catch (...)
 			{
@@ -734,7 +786,7 @@ inline void EventManager::Unregister(Token inToken)
 template<typename SenderType, typename EventType>
 inline void EventManager::Notify(SenderType& inSender, const EventType& inEvent)
 {
-	using ArgsTraits = detail::EventArgsTraits<SenderType, EventType>;
+	using ArgsTraits = detail::EventArgsTraits<SenderType&, const EventType&>;
 	using ArgsType = typename ArgsTraits::ValueType;
 
 	const auto kEventKind = ArgsTraits::kTypeIndex;
@@ -759,7 +811,7 @@ inline void ResourceDeleter<events::EventToken>::operator()(events::EventToken& 
 {
 	do
 	{
-		// Check whether the token and Event Manager exists
+		// Check whether the token exists and is not the null sentinel value 0
 		if (!inEventToken)
 		{
 			break;
@@ -771,8 +823,15 @@ inline void ResourceDeleter<events::EventToken>::operator()(events::EventToken& 
 			break;
 		}
 
-		eventManager->Unregister(inEventToken); // OK now — EventManager is complete
-
+		try 
+		{
+			eventManager->Unregister(inEventToken); // OK now — EventManager is complete
+		}
+		catch (...)
+		{
+			SABER_ASSERT(!"Token Unregister Failed!");
+		}
+		
 	} while (false);
 }
 
