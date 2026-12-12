@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdint>
 #include <execution>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <tuple>
