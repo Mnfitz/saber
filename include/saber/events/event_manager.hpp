@@ -13,11 +13,8 @@
 #include <atomic>
 #include <cstdint>
 #include <execution>
-#include <iostream>
 #include <memory>
 #include <mutex>
-#include <stdexcept>
-#include <optional>
 #include <tuple>
 #include <typeindex>
 #include <type_traits>
@@ -222,7 +219,7 @@ public:
 	///          object; a callable is invoked with the event arguments and does not receive the object itself. Any
 	///          return value is ignored. This wrapper does not keep the object alive between notifications.
 	template<typename Object, typename MethodOrLambda>
-	EventCallback(std::weak_ptr<Object>&& ioObject, MethodOrLambda&& ioMethodOrLambda) :
+	EventCallback(std::weak_ptr<Object> ioObject, MethodOrLambda&& ioMethodOrLambda) :
 		EventCallback{SignatureTag<detail::CallableTraits<std::decay_t<MethodOrLambda>>>{},
 			[weakObject = std::move(ioObject), methodOrLambda = std::forward<MethodOrLambda>(ioMethodOrLambda)]
 			(auto& inSender, const auto& inEvent) mutable // mutable: allows a mutable user lambda
@@ -256,8 +253,8 @@ public:
 	///          The constructor only accepts class types other than EventCallback, so copying an EventCallback
 	///          uses the copy constructor, and plain functions use the function-pointer overload.
 	template<typename Lambda,
-		typename = std::enable_if_t<std::is_class_v<std::decay_t<Lambda>> &&
-		                            !std::is_same_v<std::decay_t<Lambda>, EventCallback>>>
+		typename SFINAE = std::enable_if_t<std::is_class_v<std::decay_t<Lambda>>
+		                    && !std::is_same_v<std::decay_t<Lambda>, EventCallback>>>
 	EventCallback(Lambda&& ioLambda) :
 		EventCallback{SignatureTag<detail::CallableTraits<std::decay_t<Lambda>>>{}, std::forward<Lambda>(ioLambda)}
 	{
@@ -551,12 +548,8 @@ inline void EventManagerImpl::OnUnregister(Token inToken)
 
 	SABER_REQUIRE(didFind != callbackList.end());
 
-	// REVISIT: Move assign might throw an exception?
-	// If so, we might have to do something like this:
-	//		std::iter_swap(didFind, std::prev(callbackList.end()));
-	//		callbackList.pop_back();
-
 	// Fill the hole with the last element, then pop it. This is O(1) after lookup and intentionally does not preserve order.
+	CallbackElement removed = std::move(*didFind); // destroyed at scope exit, after the list is consistent
 	*didFind = std::move(callbackList.back());
 	callbackList.pop_back();
 }
@@ -572,7 +565,7 @@ inline void EventManagerImpl::OnNotify(std::type_index inEventKind, std::any&& i
 		const bool isMatching = (inEventKind == kind);
 		if (isMatching)
 		{
-			// Stop exceptions from propogating to top level with try/catch
+			// Stop exceptions from propagating to top level with try/catch
 			try
 			{
 				EventManager::Invoke(callback, inAnyArgs); // Reference operator(): invoke the callback
@@ -743,7 +736,8 @@ inline /*static*/ std::shared_ptr<EventManager>
 		// We don't use default here because there are only 2 enum values, 
 		// and we want the compiler to helpfully alert us if someone ever adds a 3rd enum
 	} // switch (inPolicy)
-
+	
+	SABER_ENSURE(result, "Unknown ThreadingPolicy!");
 	return result;
 }
 
@@ -786,6 +780,8 @@ inline void EventManager::Unregister(Token inToken)
 template<typename SenderType, typename EventType>
 inline void EventManager::Notify(SenderType& inSender, const EventType& inEvent)
 {
+	// Sender of an event cannot be const
+	static_assert(!std::is_const_v<SenderType>, "Notify requires a non-const sender");
 	using ArgsTraits = detail::EventArgsTraits<SenderType&, const EventType&>;
 	using ArgsType = typename ArgsTraits::ValueType;
 
