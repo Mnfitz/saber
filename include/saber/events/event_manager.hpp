@@ -87,7 +87,11 @@ template<typename ...Args>
 struct EventArgsTraits
 {
 	using ValueType = std::tuple<Args...>;
-	inline static const std::type_index kTypeIndex = typeid(ValueType);
+
+	static std::type_index Kind()
+	{
+		return typeid(ValueType);
+	}
 }; // struct EventArgsTraits<>
 
 // Extracts the (sender, event) parameter types from anything that can describe an event signature:
@@ -98,6 +102,15 @@ struct CallableArgs
 	using Arg1Type = std::decay_t<A1>;
 	using Arg2Type = std::decay_t<A2>;
 }; // struct CallableArgs<>
+
+// True when T has exactly one, non-template, accessible operator() whose address can be taken.
+// Used to constrain EventCallback's forwarding constructor, so that passing anything else fails at the
+// call site ("no matching constructor") instead of deep inside CallableTraits.
+template<typename T, typename = void>
+struct HasCallOperator : public std::false_type {};
+
+template<typename T>
+struct HasCallOperator<T, std::void_t<decltype(&T::operator())>> : public std::true_type {};
 
 // Primary template: class types (lambdas, functors) forward to the specialization for their operator().
 template<typename T>
@@ -193,7 +206,7 @@ public:
 	/// @tparam Object Type of the object receiving the member-function call.
 	/// @tparam Method Member-function pointer type.
 	/// @param inObject Shared pointer to the object. An rvalue is moved into the callback; an lvalue is copied.
-	///        It is taken by value so that an lvalue does not silently select the weak_ptr overload instead.
+	///        Taken by value so both lvalues (copied) and rvalues (moved) are accepted.
 	/// @param inMethod Member function to invoke for each matching notification.
 	/// @details The callback keeps the object alive as long as this wrapper or a copy retaining the captured shared
 	///          pointer exists. The member function must accept the inferred sender and event arguments; its return
@@ -251,10 +264,11 @@ public:
 	/// @details The callable must be invocable as `(SenderType&, const EventType&)`. Its argument types are deduced
 	///          and used for event matching. The callable's return value is ignored; `void` is the intended return
 	///          type. Captures follow their normal C++ copy, move, and lifetime semantics.
-	///          The constructor only accepts class types other than EventCallback, so copying an EventCallback
-	///          uses the copy constructor, and plain functions use the function-pointer overload.
+	///          The constructor only accepts types with a single non-template operator(), other than EventCallback.
+	///          Copying an EventCallback therefore uses the copy constructor, plain functions use the
+	///          function-pointer overload, and any other type fails at the call site with "no matching constructor".
 	template<typename Lambda,
-		typename SFINAE = std::enable_if_t<std::is_class_v<std::decay_t<Lambda>>
+		typename SFINAE = std::enable_if_t<detail::HasCallOperator<std::decay_t<Lambda>>::value
 		                    && !std::is_same_v<std::decay_t<Lambda>, EventCallback>>>
 	EventCallback(Lambda&& ioLambda) :
 		EventCallback{SignatureTag<detail::CallableTraits<std::decay_t<Lambda>>>{}, std::forward<Lambda>(ioLambda)}
@@ -293,7 +307,7 @@ private:
 			callback(sender, event);
 		};
 		// Store "id" that describes the sender/event args suitable for this callback
-		mEventKind = ArgsTraits::kTypeIndex;
+		mEventKind = ArgsTraits::Kind();
 	}
 
 public:
@@ -345,10 +359,16 @@ private:
 ///
 /// Notify matches the exact sender/event type pair inferred by EventCallback. It dispatches only to registrations
 /// present in the notification's callback-list snapshot; changes made during a notification affect later snapshots.
-/// With `ThreadingPolicy::kSingle`, dispatch is sequential and the manager is not intended for concurrent access.
-/// With `ThreadingPolicy::kParallel`, matching callbacks may run concurrently and without a defined order; callers
-/// must synchronize mutable callback state and any objects accessed concurrently. Do not destroy the manager while
-/// another thread is using it.
+/// With `ThreadingPolicy::kSingle`, dispatch is sequential in registration order, and the manager is not intended
+/// for concurrent access. With `ThreadingPolicy::kParallel`, matching callbacks may run concurrently and without a
+/// defined order; callers must synchronize mutable callback state and any objects accessed concurrently. Do not
+/// destroy the manager while another thread is using it.
+///
+/// @par Performance
+/// Register and Unregister each rebuild the registration list, which costs O(n) in the number of registrations
+/// (one allocation plus n reference-count copies; callbacks themselves are not copied). This keeps Notify cheap and
+/// lets it dispatch from a stable snapshot without locking, but registering or unregistering many callbacks one at
+/// a time is O(n^2) overall.
 ///
 /// @par Example
 /// @code
@@ -380,8 +400,10 @@ public:
 	/// @brief Creates a manager with the requested dispatch policy.
 	/// @param inPolicy `kSingle` dispatches sequentially; `kParallel` may invoke matching callbacks concurrently.
 	/// @return A shared pointer to the newly created manager.
-	/// @details The default policy is `ThreadingPolicy::kSingle`. Use shared ownership because RAII registration
-	///          handlers keep a weak reference to the manager for automatic unregistration.
+	/// @details The default policy is `ThreadingPolicy::kSingle`. Note that when using Mingw/GCC, there is currently
+	///          no true parallel support, and the threads run serially. This limitation is documented in SABR-106.
+	///          Use shared ownership because RAII registration handlers keep a weak reference to the manager for 
+	///          automatic unregistration.
 	static std::shared_ptr<EventManager> Make(ThreadingPolicy inPolicy = ThreadingPolicy::kSingle);
 
 	/// @brief Destroys the manager and releases its registrations.
@@ -478,140 +500,46 @@ namespace detail {
 
 // ------------------------------------------------------------------
 #if SABER_PRAGMA(REGION)
-#pragma region class EventManagerImpl
+#pragma region class EventManagerRcuImpl
 #endif
 
-class EventManagerImpl final :
-	public EventManager // is-a: EventManager
+// Lock type for ThreadingPolicy::kSingle: that manager is not used concurrently, so locking is a no-op.
+struct NullMutex
 {
-public:
-	~EventManagerImpl() override = default;
+	void lock() noexcept {}
+	void unlock() noexcept {}
+}; // struct NullMutex
 
-private:
-	friend class EventManager; // allow EventManager::Make() to construct EventManagerImpl{}
-	EventManagerImpl() = default;
-	// Writers call this before changing registrations. A notification snapshot shares the current vector;
-	// when that happens, detach the writer onto a copy so the active iteration remains unchanged.
-	auto& GetCallbackListOrCopy();
-
-private:
-	// --- EventManager(NVI)---
-	Token OnRegister(std::type_index inEventKind, EventCallback&& ioCallback) override;
-	void OnUnregister(Token inToken) override;
-	void OnNotify(std::type_index inEventKind, std::any&& inAnyArgs) override;
-
-private:
-	using CallbackList = std::vector<std::tuple<Token, std::type_index, EventCallback>>;
-	using CallbackElement = CallbackList::value_type;
-	std::shared_ptr<CallbackList> mCallbackList{std::make_shared<CallbackList>()};
-}; // class EventManagerImpl
-
-// --- inlines ---
-
-inline auto& EventManagerImpl::GetCallbackListOrCopy()
-{
-	// This implementation is single-threaded; use_count() is not a synchronization primitive.
-	{
-		const bool hasActiveSnapshot = (mCallbackList.use_count() > 1);
-		if (hasActiveSnapshot)
-		{
-			// Detach to a copy so the active snapshot remains unchanged
-			mCallbackList = std::make_shared<CallbackList>(*mCallbackList);
-		}
-	}
-	return *mCallbackList;
-}
-
-inline EventManager::Token
-	EventManagerImpl::OnRegister(std::type_index inEventKind, EventCallback&& ioCallback)
-{
-	// Create a manager-unique identity, then append the owned callback and its routing key to live state.
-	Token token = GenerateToken();
-	auto& callbackList = GetCallbackListOrCopy();
-	callbackList.emplace_back(token, inEventKind, std::move(ioCallback));
-	return token;
-}
-
-inline void EventManagerImpl::OnUnregister(Token inToken)
-{
-	// Detach first if a notification is iterating the old list, then locate the unique registration to remove.
-	auto& callbackList = GetCallbackListOrCopy();
-	auto findToken = [inToken](const CallbackElement& inElement)
-	{
-		const auto& token = std::get<0>(inElement); // <0> is `Token` from the tuple
-		const bool wasFound = (token == inToken);
-		return wasFound;
-	};
-
-	// There will only ever be one matching token, therefore, we can use std::find_if to
-	// find the first matching token and erase it without needing to go through the entire list with std::remove_if
-	const auto didFind = std::find_if(callbackList.begin(), callbackList.end(), findToken);
-
-	SABER_REQUIRE(didFind != callbackList.end());
-
-	// Fill the hole with the last element, then pop it. This is O(1) after lookup and intentionally does not preserve order.
-	CallbackElement removed = std::move(*didFind); // destroyed at scope exit, after the list is consistent
-	*didFind = std::move(callbackList.back());
-	callbackList.pop_back();
-}
-
-inline void EventManagerImpl::OnNotify(std::type_index inEventKind, std::any&& inAnyArgs)
-{
-	// Keep the current vector alive for this dispatch. Reentrant mutations will detach to a copy, so this
-	// notification sees a fixed registration set even if a callback registers or unregisters callbacks.
-	auto snapshot = mCallbackList;
-	auto invokeMatchingCallbacks = [&inAnyArgs, &inEventKind](const auto& inElement) -> void
-	{
-		const auto& [token, kind, callback] = inElement;
-		const bool isMatching = (inEventKind == kind);
-		if (isMatching)
-		{
-			// Stop exceptions from propagating to top level with try/catch
-			try
-			{
-				EventManager::Invoke(callback, inAnyArgs); // Reference operator(): invoke the callback
-			}
-			catch (...)
-			{
-				// SABER_ASSERT drops you into debugger for debug builds
-				// but does nothing for release builds
-				SABER_ASSERT(!"Unexpected exception");
-			}
-		}
-	};
-
-	// Visit the stable snapshot. Only matching event kinds are invoked; its shared ownership is released
-	// automatically on return, allowing an obsolete pre-mutation vector to be reclaimed.
-	std::for_each(snapshot->begin(), snapshot->end(), invokeMatchingCallbacks);
-}
-
-#if SABER_PRAGMA(REGION)
-#pragma endregion {}
-#endif
-
-// ------------------------------------------------------------------
-#if SABER_PRAGMA(REGION)
-#pragma region class EventManagerParallelImpl
-#endif
-
-// Parallel implementation, using RCU (read-copy-update). A published callback list is never modified:
-// writers build a replacement list under mMutex and swap it in, while notifiers take a shared snapshot
-// under mMutex and then dispatch without holding the lock. Because nothing ever writes to a list a
-// notifier can see, no use_count() check or memory fence is needed for correctness.
+// Shared implementation for both threading policies, using RCU (read-copy-update).
 //
-// List elements hold the callback through shared_ptr<const EventCallback>, so building a replacement
-// list copies reference counts rather than the callbacks themselves (no std::any copies, no allocations
-// per callback). Retired lists, and the callbacks they own, are released after mMutex is unlocked, so a
-// callback's destructor may safely call back into this manager.
-class EventManagerParallelImpl final :
+// A published callback list is never modified. Writers build a replacement list and swap it in; Notify takes
+// a shared snapshot of the published list and dispatches from it without holding any lock. A notification
+// therefore always sees a fixed set of registrations, even when a callback registers or unregisters callbacks
+// (on this thread or another) while it runs. Because nothing ever writes to a list a notifier can see, no
+// use_count() check or memory fence is needed for correctness.
+//
+// List elements hold each callback through shared_ptr<const EventCallback>, so building a replacement list
+// copies reference counts rather than the callbacks themselves (no std::any copies). The trade-off is that
+// every Register and Unregister is O(n) in the number of registrations: one allocation plus n reference-count
+// copies.
+//
+// A retired list is released only after mCallbackList points at its consistent replacement (and, for
+// kParallel, after mMutex is unlocked). A removed callback's destructor may therefore call back into this
+// manager safely.
+//
+// - kSingle:   NullMutex; matching callbacks are dispatched sequentially, in registration order.
+// - kParallel: std::mutex guards publication only and is never held while user callbacks run; matching
+//              callbacks are dispatched with std::execution::par.
+template<ThreadingPolicy kPolicy>
+class EventManagerRcuImpl final :
 	public EventManager // is-a: EventManager
 {
 public:
-	~EventManagerParallelImpl() override = default;
+	~EventManagerRcuImpl() override = default;
 
 private:
-	friend class EventManager; // allow EventManager::Make() to construct EventManagerParallelImpl
-	EventManagerParallelImpl() = default;
+	friend class EventManager; // allow EventManager::Make() to construct EventManagerRcuImpl
+	EventManagerRcuImpl() = default;
 
 private:
 	// --- EventManager(NVI)---
@@ -620,28 +548,36 @@ private:
 	void OnNotify(std::type_index inEventKind, std::any&& inAnyArgs) override;
 
 private:
+	static constexpr bool kIsParallel = (kPolicy == ThreadingPolicy::kParallel);
+	using Mutex = std::conditional_t<kIsParallel, std::mutex, NullMutex>;
+	using LockGuard = std::lock_guard<Mutex>;
+
 	using CallbackPtr = std::shared_ptr<const EventCallback>;
 	using CallbackList = std::vector<std::tuple<Token, std::type_index, CallbackPtr>>;
-	using CallbackElement = CallbackList::value_type;
+	using CallbackElement = typename CallbackList::value_type;
 	using CallbackListPtr = std::shared_ptr<const CallbackList>;
 
 	// The currently published list. Read and replaced only while holding mMutex; never modified in place.
 	CallbackListPtr mCallbackList{std::make_shared<CallbackList>()};
-	std::mutex mMutex;
-}; // class EventManagerParallelImpl
+	Mutex mMutex;
+}; // class EventManagerRcuImpl<>
+
+using EventManagerImpl = EventManagerRcuImpl<ThreadingPolicy::kSingle>;
+using EventManagerParallelImpl = EventManagerRcuImpl<ThreadingPolicy::kParallel>;
 
 // --- inlines ---
 
+template<ThreadingPolicy kPolicy>
 inline EventManager::Token
-	EventManagerParallelImpl::OnRegister(std::type_index inEventKind, EventCallback&& ioCallback)
+	EventManagerRcuImpl<kPolicy>::OnRegister(std::type_index inEventKind, EventCallback&& ioCallback)
 {
-	// Token generation is atomic and the callback allocation needs no lock, so do both before locking.
+	// Token generation is atomic and the callback allocation needs no lock, so do both up front.
 	const Token token = GenerateToken();
 	CallbackPtr callback = std::make_shared<EventCallback>(std::move(ioCallback));
 
 	CallbackListPtr retired;
 	{
-		std::lock_guard<std::mutex> lock(mMutex);
+		LockGuard lock(mMutex);
 
 		// Copy the published list (reference-count bumps only), append, and publish the replacement.
 		auto next = std::make_shared<CallbackList>();
@@ -650,15 +586,17 @@ inline EventManager::Token
 		next->emplace_back(token, inEventKind, std::move(callback));
 		retired = std::exchange(mCallbackList, std::move(next));
 	}
-	// `retired` is released here, outside the lock. Notifiers still holding it keep it alive.
+	// `retired` is released here, after the replacement is published (and outside the lock for kParallel).
+	// Snapshots still held by in-progress notifications keep it alive until they finish.
 	return token;
 }
 
-inline void EventManagerParallelImpl::OnUnregister(Token inToken)
+template<ThreadingPolicy kPolicy>
+inline void EventManagerRcuImpl<kPolicy>::OnUnregister(Token inToken)
 {
 	CallbackListPtr retired;
 	{
-		std::lock_guard<std::mutex> lock(mMutex);
+		LockGuard lock(mMutex);
 
 		const CallbackList& current = *mCallbackList;
 		const auto found = std::find_if(current.begin(), current.end(),
@@ -677,37 +615,53 @@ inline void EventManagerParallelImpl::OnUnregister(Token inToken)
 		next->insert(next->end(), std::next(found), current.end());
 		retired = std::exchange(mCallbackList, std::move(next));
 	}
-	// The old list is released here, outside the lock. If no notifier still holds a snapshot that contains it,
-	// the removed callback is destroyed now, so its destructor may safely call back into this manager.
+	// The old list is released here, after the replacement is published (and outside the lock for kParallel).
+	// If no notification still holds a snapshot containing it, the removed callback is destroyed now, so its
+	// destructor may safely call back into this manager.
 }
 
-inline void EventManagerParallelImpl::OnNotify(std::type_index inEventKind, std::any&& inAnyArgs)
+template<ThreadingPolicy kPolicy>
+inline void EventManagerRcuImpl<kPolicy>::OnNotify(std::type_index inEventKind, std::any&& inAnyArgs)
 {
 	CallbackListPtr snapshot;
 	{
-		// Capture the published list while synchronized, then release the mutex before executing user code.
-		std::lock_guard<std::mutex> lock(mMutex);
+		// Capture the published list, then release the lock before executing user code.
+		LockGuard lock(mMutex);
 		snapshot = mCallbackList;
 	}
 
-	// The snapshot is immutable. Different matching callbacks may run concurrently, and the same callback may
-	// run concurrently across overlapping notifications, so callback state must be safe for concurrent invocation.
 	auto invokeMatchingCallbacks = [inEventKind, &inAnyArgs](const CallbackElement& inElement)
 	{
 		const auto& [token, kind, callback] = inElement;
 		const bool isMatching = (inEventKind == kind);
 		if (isMatching)
 		{
-			try {
+			// Stop exceptions from propagating to top level with try/catch
+			try
+			{
 				EventManager::Invoke(*callback, inAnyArgs);
 			}
 			catch (...)
 			{
+				// SABER_ASSERT drops you into debugger for debug builds
+				// but does nothing for release builds
 				SABER_ASSERT(!"Unexpected exception");
 			}
 		}
 	};
-	std::for_each(std::execution::par, snapshot->begin(), snapshot->end(), invokeMatchingCallbacks);
+
+	// The snapshot is immutable for this dispatch.
+	if constexpr (kIsParallel)
+	{
+		// Different matching callbacks may run concurrently, and the same callback may run concurrently across
+		// overlapping notifications, so callback state must be safe for concurrent invocation.
+		std::for_each(std::execution::par, snapshot->begin(), snapshot->end(), invokeMatchingCallbacks);
+	}
+	else
+	{
+		// Sequential, in registration order.
+		std::for_each(snapshot->begin(), snapshot->end(), invokeMatchingCallbacks);
+	}
 }
 
 #if SABER_PRAGMA(REGION)
@@ -786,7 +740,7 @@ inline void EventManager::Notify(SenderType& inSender, const EventType& inEvent)
 	using ArgsTraits = detail::EventArgsTraits<SenderType&, const EventType&>;
 	using ArgsType = typename ArgsTraits::ValueType;
 
-	const auto kEventKind = ArgsTraits::kTypeIndex;
+	const auto kEventKind = ArgsTraits::Kind();
 	ArgsType args{inSender, inEvent};
 	OnNotify(kEventKind, std::any{args}); // Explicit copy
 }

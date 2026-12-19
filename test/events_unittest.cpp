@@ -6,16 +6,21 @@
 //   - EventManager::Register<>() (consume + observe overloads)
 //   - EventManager::Unregister()
 //   - EventManager::Notify<>()
+//   - EventCallback constructors (function, member function, shared_ptr, weak_ptr)
+//   - Reentrancy (register/unregister during dispatch, callback destructors)
+//   - Parallel register/notify/unregister under contention
 //
 // Framework: Catch2 v3
 // Standard:  C++17
 // ============================================================================
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "saber/events/event_manager.hpp"
 
 #include <atomic>
+#include <memory>
 #include <thread>
 #include <tuple>
 #include <typeindex>
@@ -789,6 +794,293 @@ TEST_CASE("TokenHandler unregisters on scope exit", "[TokenHandler]")
         handler = manager->Register(UsingRAII{}, MakeLoggingCallback<DamageEvent>(log));
         REQUIRE(static_cast<bool>(handler));
     }
+}
+
+// ============================================================================
+// SECTION: EventCallback constructors
+// ============================================================================
+
+static int sFreeFunctionTotal = 0;
+
+void FreeDamageHandler(TestSender& ioSender, const DamageEvent& inEvent)
+{
+    sFreeFunctionTotal += inEvent.mAmount;
+    ++ioSender.mId;
+}
+
+void NoexceptByValueDamageHandler(const TestSender&, DamageEvent inEvent) noexcept
+{
+    sFreeFunctionTotal += inEvent.mAmount;
+}
+
+struct DamageListener
+{
+    int mTotal{};
+
+    void OnDamage(TestSender&, const DamageEvent& inEvent) { mTotal += inEvent.mAmount; }
+    void OnDamageConst(const TestSender&, const DamageEvent&) const noexcept { ++mConstCalls; }
+
+    mutable int mConstCalls{};
+};
+
+TEST_CASE("EventCallback supports every constructor form", "[EventCallback][Constructors]")
+{
+    auto manager = EventManager::Make();
+    TestSender localSender{};
+
+    SECTION("Free function pointer, and a bare function name")
+    {
+        sFreeFunctionTotal = 0;
+        auto byPointer = manager->Register(UsingRAII{}, EventCallback{&FreeDamageHandler});
+        auto byName = manager->Register(UsingRAII{}, EventCallback{FreeDamageHandler});
+
+        manager->Notify(localSender, DamageEvent{5});
+
+        REQUIRE(sFreeFunctionTotal == 10);
+        REQUIRE(localSender.mId == 2); // Sender is passed by reference, not copied
+    }
+
+    SECTION("noexcept free function taking the event by value")
+    {
+        sFreeFunctionTotal = 0;
+        auto handler = manager->Register(UsingRAII{}, EventCallback{&NoexceptByValueDamageHandler});
+
+        manager->Notify(localSender, DamageEvent{3});
+
+        REQUIRE(sFreeFunctionTotal == 3);
+    }
+
+    SECTION("Member function bound to a raw object pointer")
+    {
+        DamageListener listener{};
+        auto handler = manager->Register(UsingRAII{}, EventCallback{&listener, &DamageListener::OnDamage});
+
+        manager->Notify(localSender, DamageEvent{4});
+
+        REQUIRE(listener.mTotal == 4);
+    }
+
+    SECTION("Member function bound to a shared_ptr (lvalue and rvalue) keeps the object alive")
+    {
+        auto listener = std::make_shared<DamageListener>();
+        std::weak_ptr<DamageListener> observer = listener;
+
+        auto fromLvalue = manager->Register(UsingRAII{}, EventCallback{listener, &DamageListener::OnDamageConst});
+        auto fromRvalue = manager->Register(UsingRAII{},
+            EventCallback{std::make_shared<DamageListener>(), &DamageListener::OnDamage});
+
+        listener.reset(); // The callback now holds the only strong reference
+        REQUIRE_FALSE(observer.expired());
+
+        manager->Notify(localSender, DamageEvent{1});
+        REQUIRE(observer.lock()->mConstCalls == 1);
+
+        fromLvalue.Reset(); // Destroys the callback, and with it the last strong reference
+        REQUIRE(observer.expired());
+    }
+
+    SECTION("weak_ptr with a member function dispatches only while the object is alive")
+    {
+        auto listener = std::make_shared<DamageListener>();
+        std::weak_ptr<DamageListener> weakListener = listener;
+        auto handler = manager->Register(UsingRAII{}, EventCallback{weakListener, &DamageListener::OnDamage});
+
+        manager->Notify(localSender, DamageEvent{2});
+        REQUIRE(listener->mTotal == 2);
+
+        listener.reset(); // The callback must not keep the object alive
+        REQUIRE(weakListener.expired());
+        REQUIRE_NOTHROW(manager->Notify(localSender, DamageEvent{2}));
+    }
+
+    SECTION("weak_ptr with a lambda is gated by the object's lifetime")
+    {
+        auto owner = std::make_shared<int>(0);
+        int total = 0;
+        auto handler = manager->Register(UsingRAII{}, EventCallback{std::weak_ptr<int>{owner},
+            [&total](TestSender&, const DamageEvent& inEvent) { total += inEvent.mAmount; }});
+
+        manager->Notify(localSender, DamageEvent{6});
+        REQUIRE(total == 6);
+
+        owner.reset();
+        manager->Notify(localSender, DamageEvent{6});
+        REQUIRE(total == 6); // Skipped once the weak_ptr expired
+    }
+
+    SECTION("mutable lambda keeps its own state between notifications")
+    {
+        int lastSeen = 0;
+        auto handler = manager->Register(UsingRAII{}, EventCallback{
+            [&lastSeen, count = 0](const TestSender&, const DamageEvent&) mutable { lastSeen = ++count; }});
+
+        manager->Notify(localSender, DamageEvent{});
+        manager->Notify(localSender, DamageEvent{});
+
+        REQUIRE(lastSeen == 2);
+    }
+
+    SECTION("Copying a non-const EventCallback uses the copy constructor")
+    {
+        int callCount = 0;
+        auto original = EventCallback([&callCount](const TestSender&, const DamageEvent&) { ++callCount; });
+        EventCallback copy{original}; // Must not be captured by the forwarding constructor
+
+        auto first = manager->Register(UsingRAII{}, original);
+        auto second = manager->Register(UsingRAII{}, copy);
+        manager->Notify(localSender, DamageEvent{});
+
+        REQUIRE(callCount == 2);
+        REQUIRE(copy.GetEventKind() == original.GetEventKind());
+    }
+}
+
+// ============================================================================
+// SECTION: Reentrancy (both threading policies)
+// ============================================================================
+
+// Registers callbacks on the manager from its destructor. When a callback that owns one of these is
+// unregistered, the destructor runs while the manager is part-way through removing that callback.
+struct ReenterOnDestroy
+{
+    std::weak_ptr<EventManager> mManager;
+    std::vector<EventManager::Token>* mOutTokens{};
+    int mRegistrations{};
+
+    ~ReenterOnDestroy()
+    {
+        if (auto manager = mManager.lock())
+        {
+            // Keep the registrations (don't unregister them here) so the list grows enough to reallocate.
+            for (int i = 0; i < mRegistrations; ++i)
+                mOutTokens->push_back(manager->Register(EventCallback([](const TestSender&, const DamageEvent&) {})));
+        }
+    }
+};
+
+TEST_CASE("Callbacks may register and unregister during dispatch", "[EventManager][Reentrancy]")
+{
+    const auto policy = GENERATE(ThreadingPolicy::kSingle, ThreadingPolicy::kParallel);
+    auto manager = EventManager::Make(policy);
+
+    SECTION("A callback can unregister itself; it does not fire again")
+    {
+        std::atomic<int> callCount{0};
+        EventManager::Token self{};
+        self = manager->Register(EventCallback([&](const TestSender&, const DamageEvent&)
+        {
+            ++callCount;
+            manager->Unregister(self);
+        }));
+
+        manager->Notify(sender, DamageEvent{});
+        manager->Notify(sender, DamageEvent{});
+
+        REQUIRE(callCount == 1);
+    }
+
+    SECTION("A callback registered during dispatch fires from the next notification")
+    {
+        std::atomic<int> lateCalls{0};
+        std::vector<EventManager::TokenHandler> lateHandlers;
+        auto registrar = manager->Register(UsingRAII{}, EventCallback([&](const TestSender&, const DamageEvent&)
+        {
+            if (lateHandlers.empty())
+            {
+                lateHandlers.push_back(manager->Register(UsingRAII{},
+                    EventCallback([&lateCalls](const TestSender&, const DamageEvent&) { ++lateCalls; })));
+            }
+        }));
+
+        manager->Notify(sender, DamageEvent{});
+        REQUIRE(lateCalls == 0); // Not part of the snapshot that was being dispatched
+
+        manager->Notify(sender, DamageEvent{});
+        REQUIRE(lateCalls == 1);
+    }
+
+    SECTION("A removed callback's destructor may call back into the manager")
+    {
+        // Regression: EventManagerImpl::OnUnregister used to destroy the callback mid-update, so a
+        // reallocating Register from its destructor left a dangling iterator and crashed.
+        std::vector<EventManager::Token> others;
+        for (int i = 0; i < 3; ++i)
+            others.push_back(manager->Register(EventCallback([](const TestSender&, const DamageEvent&) {})));
+
+        auto reenter = std::make_shared<ReenterOnDestroy>();
+        reenter->mManager = manager;
+        reenter->mOutTokens = &others; // Unregistered at the end of this section
+        reenter->mRegistrations = 64;
+        const auto token = manager->Register(EventCallback([reenter](const TestSender&, const DamageEvent&) {}));
+        reenter.reset(); // The registered callback now owns the only reference
+
+        // Keep the removed element away from the end of the list, so it is not a simple pop_back
+        others.push_back(manager->Register(EventCallback([](const TestSender&, const DamageEvent&) {})));
+
+        REQUIRE_NOTHROW(manager->Unregister(token));
+        REQUIRE_NOTHROW(manager->Notify(sender, DamageEvent{}));
+
+        for (const auto& other : others)
+            manager->Unregister(other);
+    }
+}
+
+// ============================================================================
+// SECTION: Parallel contention
+// ============================================================================
+
+TEST_CASE("Parallel EventManager handles concurrent register, notify and unregister", "[EventManager][Parallel]")
+{
+    auto manager = EventManager::Make(ThreadingPolicy::kParallel);
+
+    constexpr int kThreadCount = 4;
+    constexpr int kIterationsPerThread = 500;
+    std::atomic<int> ownCallbackHits{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreadCount);
+
+    for (int threadIndex = 0; threadIndex < kThreadCount; ++threadIndex)
+    {
+        threads.emplace_back([&manager, &ownCallbackHits]
+        {
+            TestSender localSender{};
+            for (int iteration = 0; iteration < kIterationsPerThread; ++iteration)
+            {
+                // Each thread's own callback is registered before its Notify, so that Notify must reach it.
+                // Other threads' notifications may still invoke this callback from an older snapshot after
+                // this iteration ends, so it captures the sender's address by value and only touches
+                // `ownCallbackFired` when the notification came from this thread (which is still waiting on it).
+                bool ownCallbackFired = false;
+                {
+                    auto handler = manager->Register(UsingRAII{},
+                        EventCallback([fired = &ownCallbackFired, expectedSender = &localSender]
+                            (TestSender& ioSender, const DamageEvent&)
+                        {
+                            if (&ioSender == expectedSender)
+                                *fired = true;
+                        }));
+                    manager->Notify(localSender, DamageEvent{});
+                } // handler dtor: Unregister() while other threads are registering and notifying
+
+                if (ownCallbackFired)
+                    ownCallbackHits.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+
+    for (auto& thread : threads)
+        thread.join();
+
+    REQUIRE(ownCallbackHits.load() == kThreadCount * kIterationsPerThread);
+
+    // Every RAII handler has unregistered, so nothing is left to dispatch to.
+    int leftoverCalls = 0;
+    auto probe = manager->Register(UsingRAII{}, EventCallback([&leftoverCalls](const TestSender&, const DamageEvent&)
+    {
+        ++leftoverCalls;
+    }));
+    manager->Notify(sender, DamageEvent{});
+    REQUIRE(leftoverCalls == 1);
 }
 
 } // namespace events_unittest
