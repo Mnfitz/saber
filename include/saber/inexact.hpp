@@ -55,12 +55,6 @@ public:
     public:
         Eq(const T& inLHS) : mLHS{ inLHS } {}
 
-        template<typename U = T, typename SFINAE = std::enable_if_t<std::is_integral_v<U>>>
-        bool operator()(const T& inRHS) const
-        {
-            return (mLHS == inRHS); // integral types can be compared using regular equality
-        }
-
         bool operator()(const T& inRHS) const
         {
             if constexpr (!std::is_floating_point_v<T>)
